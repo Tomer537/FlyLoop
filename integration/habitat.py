@@ -24,8 +24,10 @@ class HabitatScene:
         poles = (Pillar("habitat_pillar", float(rng.uniform(3.7, 4.6)), y / 2),
                  Pillar("habitat_far", 12.5, -3.3))
         food = (8.5, y) if food is None else tuple(food)
-        if not all(math.isfinite(coord) for coord in food):
-            raise ValueError("Координаты еды должны быть конечными числами.")
+        if len(food) != 2 or not all(math.isfinite(coord) for coord in food):
+            raise ValueError("У еды должно быть две конечные координаты.")
+        if threat_delay is not None and (not math.isfinite(threat_delay) or threat_delay < 0):
+            raise ValueError("Задержка стимула должна быть конечной и неотрицательной.")
         for pole in poles:
             if math.hypot(food[0]-pole.x, food[1]-pole.y) < pole.radius + 2.25:
                 raise ValueError("Еда должна быть дальше от столба.")
@@ -46,6 +48,53 @@ class HabitatScene:
         return np.asarray((self.food[0]+1.4, self.food[1]))
 
 
+def plan_ground_route(start, goal, obstacles, *, margin=2.15):
+    """Plan a route, or cautiously retreat from an obstacle-clearance margin.
+
+    Landing drift can leave the fly's centre just within the normal planner
+    margin. Allow only increasing clearance from each such obstacle on the
+    first segment, then immediately return to the original clearance rule.
+    """
+    try:
+        return plan_path(start, goal, obstacles, margin=margin)
+    except ValueError:
+        pass
+
+    start = np.asarray(start, dtype=float)
+    circles = [(np.array((pole.x, pole.y)), pole.radius) for pole in obstacles]
+    # Do not plan escape from inside the physical pillar itself.
+    if any(np.linalg.norm(start - centre) <= radius for centre, radius in circles):
+        return None
+    if not any(np.linalg.norm(start - centre) < radius + margin for centre, radius in circles):
+        return None
+
+    for length in (.45, .90, 1.50, 2.40):
+        for angle in np.linspace(0, 2 * math.pi, 16, endpoint=False):
+            delta = length * np.array([math.cos(angle), math.sin(angle)])
+            dest = start + delta
+            admissible = True
+            for centre, radius in circles:
+                offset = start - centre
+                clear_radius = radius + margin
+                if np.linalg.norm(offset) < clear_radius:
+                    # Nonnegative derivative at start implies monotonically
+                    # increasing radial distance along this straight segment.
+                    if float(offset @ delta) < 0 or np.linalg.norm(dest - centre) < clear_radius + .35:
+                        admissible = False
+                        break
+                else:
+                    t = np.clip(float(-offset @ delta) / length**2, 0., 1.)
+                    if np.linalg.norm(offset + t * delta) < clear_radius:
+                        admissible = False
+                        break
+            if admissible:
+                try:
+                    return np.vstack((dest, plan_path(dest, goal, obstacles, margin=margin)))
+                except ValueError:
+                    continue
+    return None
+
+
 class HabitatController:
     def __init__(self, env, decoder, scene):
         self.env, self.decoder, self.scene = env, decoder, scene
@@ -62,7 +111,7 @@ class HabitatController:
         self.auto_at = None
         self.auto_sent = False
         self.started = self.data.time
-        self.route = plan_path(self.data.xpos[self.root, :2].copy(), self.food, env.obstacles)
+        self.route = plan_ground_route(self.data.xpos[self.root, :2], self.food, env.obstacles)
         self.waypoint = 0
         self.pilot = None
         self.events = []
@@ -80,20 +129,20 @@ class HabitatController:
             self.events.append((state, round(elapsed, 3)))
             labels = {"seek": "ищет еду", "feed": "кормится", "groom": "умывается передними лапами",
                       "rest": "отдыхает", "escape_takeoff": "взлёт", "escape_cruise": "уходит от стимула",
-                      "escape_landing": "снижается", "escape_settling": "ставит лапы", "landed": "приземлилась"}
+                      "escape_landing": "снижается", "escape_settling": "ставит лапы", "landed": "приземлилась",
+                      "escape_blocked": "нет безопасного пути взлёта", "route_blocked": "нет безопасного пути к еде"}
             print(f"[Habitat] {elapsed:.2f} с: {labels.get(state, state)}", flush=True)
         return state
 
-    def _escape_goal(self, pos, threat):
+    def _escape_pilot(self, pos, threat):
         away = pos - threat
         angle = math.atan2(away[1], away[0]) if np.linalg.norm(away) > .01 else math.pi
         for offset in (0., .45, -.45, .90, -.90, 1.50, -1.50):
             dest = pos + 7. * np.asarray((math.cos(angle+offset), math.sin(angle+offset)))
             try:
-                plan_path(pos, dest, self.env.obstacles)
+                return FlightController(self.env, goal=dest)
             except ValueError:
                 continue
-            return dest
         return None
 
     def _walk(self, elapsed, decision, pos):
@@ -102,7 +151,9 @@ class HabitatController:
         goal_angle, drive = 0., 0.
         if decision == "seek":
             point = self.route[self.waypoint]
-            if np.linalg.norm(point - pos) < .75 and self.waypoint+1 < len(self.route):
+            inside_margin = any(math.hypot(pos[0] - pole.x, pos[1] - pole.y) < pole.radius + 2.15
+                                for pole in self.env.obstacles)
+            if np.linalg.norm(point - pos) < (.25 if inside_margin else .75) and self.waypoint+1 < len(self.route):
                 self.waypoint += 1
                 point = self.route[self.waypoint]
             dx, dy = point - pos
@@ -163,18 +214,24 @@ class HabitatController:
             if phase == "landed":
                 self.landing_count += 1
                 self.pilot = None
-                self.route = plan_path(self.data.xpos[self.root, :2].copy(),
-                                       self.food, self.env.obstacles)
+                self.route = plan_ground_route(self.data.xpos[self.root, :2],
+                                               self.food, self.env.obstacles)
                 self.waypoint = 0
                 return self._record("landed", elapsed)
             return self._record("escape_" + phase, elapsed)
         if action == "escape":
-            goal = self._escape_goal(pos, threat)
-            if goal is not None:
-                self.pilot = FlightController(self.env, goal=goal)
-                self.pilot.step()
-                return self._record("escape_takeoff", elapsed)
-            action = "rest"
+            self.pilot = self._escape_pilot(pos, threat)
+            if self.pilot is not None:
+                phase = self.pilot.step()
+                return self._record("escape_" + phase, elapsed)
+            self.policy.cancel_escape()
+            self._record("escape_blocked", elapsed)
+            self._walk(elapsed, "rest", pos)
+            return "escape_blocked"
+        if action == "seek" and self.route is None:
+            self._record("route_blocked", elapsed)
+            self._walk(elapsed, "rest", pos)
+            return "route_blocked"
         self._record(action, elapsed)
         self._walk(elapsed, action, pos)
         return action

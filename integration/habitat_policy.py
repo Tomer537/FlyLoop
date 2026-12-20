@@ -46,6 +46,11 @@ class HabitatPolicy:
         self.state, self._ticks = state, 0
         return state
 
+    def cancel_escape(self) -> None:
+        """Abort an unlaunched escape without rearming its active stimulus."""
+        if self.state == "escape" and not self._saw_airborne:
+            self._enter("seek")
+
     def step(
         self, *, food_distance: float, threat_distance: float | None = None,
         airborne: bool = False,
