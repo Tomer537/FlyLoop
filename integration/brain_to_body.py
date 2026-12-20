@@ -1,5 +1,11 @@
+from __future__ import annotations
+
 import numpy as np
-from brain.neural_simulator import BANCBrainSimulator
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from brain.neural_simulator import BANCBrainSimulator
 from nervous_system.motor_pathways import (
     LEGS,
     TRIPOD_A,
@@ -13,34 +19,40 @@ class BrainToBodyDecoder:
     в согласованную триподальную походку с поворотами от зрительного входа.
     """
 
-    def __init__(self, brain: BANCBrainSimulator, actuated_dof_objs: list, neutral_action: np.ndarray):
+    def __init__(self, brain: BANCBrainSimulator, actuated_dof_objs: list, neutral_action: np.ndarray, *, physics_dt: float | None = None):
         self.brain = brain
         self.cfg = brain.cfg
         self.neutral_action = neutral_action
         self.dof_mapping = build_motor_to_dof_mapping(actuated_dof_objs)
         self.phase: float = 0.0
+        self.physics_dt = physics_dt if physics_dt is not None else brain.dt
+        self.steer_bias: float | None = None
 
-    def decode(self, leg_loads: dict[str, float] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    def decode(self, leg_loads: dict[str, float] | None = None, *,
+               drive_command: float | None = None, route_turn: float = 0.0
+               ) -> tuple[np.ndarray, np.ndarray]:
         cfg = self.cfg
 
         acts = sorted(self.brain.motor_activation.values(), reverse=True)
         top_mn_act = float(np.mean(acts[:15])) if acts else 0.0
-        drive = float(np.clip(top_mn_act * 65.0, 0.0, 1.35))
+        # The explicit demo drive does not fake neuron activity. In BANC mode
+        # only recorded simulated firing drives the gait.
+        drive = float(np.clip(top_mn_act * 65.0 if drive_command is None else drive_command, 0.0, 1.35))
 
         step_freq_hz = 11.0 * drive
-        self.phase = (self.phase + 2.0 * np.pi * step_freq_hz * self.brain.dt) % (2.0 * np.pi)
+        self.phase = (self.phase + 2.0 * np.pi * step_freq_hz * self.physics_dt) % (2.0 * np.pi)
 
         # Дифференциальное руление от левых и правых рулевых DN (DNa01 / DNa02)
         # Если активнее правые DNa — укорачиваем шаг правой стороны и удлиняем левой (поворот вправо/от препятствия)
         raw_diff = self.brain.right_steer_rate - self.brain.left_steer_rate
-        if not hasattr(self, "steer_bias"):
+        if self.steer_bias is None:
             self.steer_bias = raw_diff
         else:
             # Медленная адаптация базового баланса (~5 секунд)
             self.steer_bias = 0.9995 * self.steer_bias + 0.0005 * raw_diff
             
         steer_diff = float(np.clip(
-            (raw_diff - self.steer_bias) * cfg.steering_gain,
+            (raw_diff - self.steer_bias) * cfg.steering_gain + 0.48 * route_turn,
             -0.50,
             0.50,
         ))
@@ -82,6 +94,12 @@ class BrainToBodyDecoder:
                     cpg_term = -0.60 * cfg.cpg_stride_amp * swing
                 elif "H" in leg:
                     cpg_term = 0.60 * cfg.cpg_stride_amp * swing
+                else:
+                    cpg_term = 0.18 * cfg.cpg_stride_amp * swing
+            elif role == "coxa_pitch":
+                cpg_term = 0.14 * cfg.cpg_lift_amp * lift
+            elif role == "femur_roll":
+                cpg_term = -0.13 * cfg.cpg_lift_amp * lift
             elif role == "femur_pitch":
                 cpg_term = cfg.cpg_lift_amp * lift
             elif role == "tibia_pitch":
