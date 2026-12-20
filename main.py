@@ -22,10 +22,12 @@ def argument_parser():
     p.add_argument("--headless", action="store_true", help="Run without eye or viewer rendering.")
     p.add_argument("--seconds", type=float, help="Stop after this much simulated time.")
     p.add_argument("--seed", type=int, default=7, help="Seed for background input in BANC mode.")
+    p.add_argument("--playback-rate", type=float, default=1.0,
+                   help="Viewer speed from 0 to 1; try 0.1 to inspect wingbeats.")
     return p
 
 
-def play_in_viewer(viewer, step, *, dt, fps, max_steps,
+def play_in_viewer(viewer, step, *, dt, fps, max_steps, rate=1.0,
                    clock=time.monotonic, sleep=time.sleep):
     """Update the window on wall time; let slow physics run in slow motion."""
     period = 1.0 / fps
@@ -34,7 +36,7 @@ def play_in_viewer(viewer, step, *, dt, fps, max_steps,
     viewer.sync(state_only=True)
     while viewer.is_running() and (max_steps is None or index < max_steps):
         deadline = clock() + period
-        fractional_steps += period / dt
+        fractional_steps += period * rate / dt
         budget = int(fractional_steps)
         fractional_steps -= budget
         if max_steps is not None:
@@ -62,6 +64,10 @@ def run(args) -> dict:
             "Для ходьбы с коннектомом запусти ./scripts/setup.sh --walk, "
             "для просмотра без набора данных — python main.py --mode demo."
         )
+
+    rate = getattr(args, "playback_rate", 1.0)
+    if not 0 < rate <= 1:
+        raise ValueError("--playback-rate must be greater than 0 and at most 1.")
 
     uses_eyes = args.mode == "walk" and not args.headless
     body = FlyBody(kp=cfg.kp_actuator, vision=uses_eyes)
@@ -157,7 +163,7 @@ def run(args) -> dict:
                     viewer.cam.elevation = -28.0
                     viewer.cam.azimuth = 145.0
                 play_in_viewer(viewer, one_step, dt=env.dt,
-                               fps=cfg.target_fps, max_steps=max_steps)
+                               fps=cfg.target_fps, max_steps=max_steps, rate=rate)
         finish = env.sim.mj_data.xpos[body.thorax_id].copy()
         measured.update(phase=state, initial_xyz=start.tolist(), final_xyz=finish.tolist())
         print(f"[FlyLoop] Итог: {measured}")
