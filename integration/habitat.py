@@ -48,6 +48,11 @@ class HabitatScene:
         return np.asarray((self.food[0]+1.4, self.food[1]))
 
 
+def within_clearance(start, obstacles, margin=2.15):
+    return any(math.hypot(start[0] - pole.x, start[1] - pole.y) < pole.radius + margin
+               for pole in obstacles)
+
+
 def plan_ground_route(start, goal, obstacles, *, margin=2.15):
     """Plan a route, or cautiously retreat from an obstacle-clearance margin.
 
@@ -111,14 +116,19 @@ class HabitatController:
         self.auto_at = None
         self.auto_sent = False
         self.started = self.data.time
-        self.route = plan_ground_route(self.data.xpos[self.root, :2], self.food, env.obstacles)
-        self.waypoint = 0
+        self._reset_route()
         self.pilot = None
         self.events = []
         self.state = ""
         self.state_since = 0.
         self.min_food_distance = math.inf
         self.landing_count = 0
+
+    def _reset_route(self):
+        start = self.data.xpos[self.root, :2]
+        self.route = plan_ground_route(start, self.food, self.env.obstacles)
+        self.retreat_first = within_clearance(start, self.env.obstacles)
+        self.waypoint = 0
 
     def clear(self):
         self.ground.clear()
@@ -140,6 +150,9 @@ class HabitatController:
         for offset in (0., .45, -.45, .90, -.90, 1.50, -1.50):
             dest = pos + 7. * np.asarray((math.cos(angle+offset), math.sin(angle+offset)))
             try:
+                # Reject candidates using the same sensed starting point as the
+                # ground step, then verify using the flight controller's forward state.
+                plan_path(pos, dest, self.env.obstacles)
                 return FlightController(self.env, goal=dest)
             except ValueError:
                 continue
@@ -151,9 +164,8 @@ class HabitatController:
         goal_angle, drive = 0., 0.
         if decision == "seek":
             point = self.route[self.waypoint]
-            inside_margin = any(math.hypot(pos[0] - pole.x, pos[1] - pole.y) < pole.radius + 2.15
-                                for pole in self.env.obstacles)
-            if np.linalg.norm(point - pos) < (.25 if inside_margin else .75) and self.waypoint+1 < len(self.route):
+            arrival = .25 if self.retreat_first and self.waypoint == 0 else .75
+            if np.linalg.norm(point - pos) < arrival and self.waypoint+1 < len(self.route):
                 self.waypoint += 1
                 point = self.route[self.waypoint]
             dx, dy = point - pos
@@ -214,9 +226,7 @@ class HabitatController:
             if phase == "landed":
                 self.landing_count += 1
                 self.pilot = None
-                self.route = plan_ground_route(self.data.xpos[self.root, :2],
-                                               self.food, self.env.obstacles)
-                self.waypoint = 0
+                self._reset_route()
                 return self._record("landed", elapsed)
             return self._record("escape_" + phase, elapsed)
         if action == "escape":
