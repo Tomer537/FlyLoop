@@ -1,5 +1,9 @@
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass
@@ -7,7 +11,7 @@ class SimConfig:
     # Пути
     brain_path: str = os.environ.get(
         "FLY_AND_HIGH_BRAIN_PATH",
-        "data/processed/banc_v888_brain_official.pt",
+        str(PROJECT_ROOT / "data" / "processed" / "banc_v888_brain_official.pt"),
     )
     device: str | None = None
 
