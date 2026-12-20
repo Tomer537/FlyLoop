@@ -61,6 +61,25 @@ class MotionTests(unittest.TestCase):
         world.warmup(600)
         pilot = FlightController(world, goal=(11, 0))
         self.addCleanup(pilot.clear)
+        data = world.sim.mj_data
+        legs = [idx for indexes in world.body.leg_dof_indices.values() for idx in indexes]
+        feet = list(world.body.tarsus_ids.values())
+        start_foot_drop = np.mean(data.xpos[pilot.root, 2] - data.xpos[feet, 2])
+        cruise_foot_drop = np.inf
+        bank_peak = 0.0
+        # Track the outermost mesh vertex, fixed in its own geom frame, rather
+        # than treating matching actuator ranges as proof of mirrored motion.
+        model = world.sim.mj_model
+        wing_tips = []
+        for side in "lr":
+            geom = model.geom(f"{world.body.name}/{side}_wing").id
+            mesh = model.geom_dataid[geom]
+            first = model.mesh_vertadr[mesh]
+            vertices = model.mesh_vert[first:first + model.mesh_vertnum[mesh]]
+            points = vertices @ data.geom_xmat[geom].reshape(3, 3).T + data.geom_xpos[geom]
+            pivot = data.xpos[model.geom_bodyid[geom]]
+            wing_tips.append((geom, vertices[np.linalg.norm(points - pivot, axis=1).argmax()]))
+        cruise_tips = []
         wings = [idx for idx, (name, _) in world.body.extra_dofs.items() if "wing" in name]
         lows, highs = np.full(6, np.inf), np.full(6, -np.inf)
         phases, peak, hits = set(), -math.inf, 0
@@ -70,19 +89,50 @@ class MotionTests(unittest.TestCase):
             z = float(world.sim.mj_data.xpos[pilot.root, 2])
             peak = max(peak, z)
             hits += world.obstacle_contact()
+            if phase == "cruise":
+                cruise_foot_drop = min(cruise_foot_drop, float(np.mean(z - data.xpos[feet, 2])))
+                bank_peak = max(bank_peak, abs(float(data.xmat[pilot.root, 7])))
             if index % 20 == 0:
                 actual = world.sim.get_joint_angles(world.body.name)[world.body.actuated_idx[wings]]
                 lows, highs = np.minimum(lows, actual), np.maximum(highs, actual)
+                if phase == "cruise":
+                    world_from_body = data.xmat[pilot.root].reshape(3, 3)
+                    cruise_tips.append([
+                        (data.geom_xmat[g].reshape(3, 3) @ tip + data.geom_xpos[g]
+                         - data.xpos[pilot.root]) @ world_from_body
+                        for g, tip in wing_tips
+                    ])
             if phase == "landed":
                 break
-        final = world.sim.mj_data.xpos[pilot.root]
+        final = data.xpos[pilot.root].copy()
+        self.assertLess(cruise_foot_drop, .78 * start_foot_drop)
+        self.assertGreater(bank_peak, .02)
+        self.assertLess(bank_peak, .45)
+        self.assertGreaterEqual(pilot._feet_on_ground(), 3)
         self.assertTrue({"takeoff", "cruise", "landing", "landed"} <= phases)
         self.assertGreater(peak - pilot.start[2], 2.5)
         self.assertTrue(np.all(highs - lows > .02))
+        tips = np.asarray(cruise_tips)
+        left, right = tips[:, 0], tips[:, 1]
+        self.assertTrue(np.all(left[:, 1] > 1.5))
+        self.assertTrue(np.all(right[:, 1] < -1.5))
+        self.assertGreater(np.ptp(left[:, 0]), .55)
+        self.assertGreater(np.ptp(right[:, 0]), .55)
+        self.assertLess(np.max(np.abs(left - right * (1., -1., 1.))), .08)
         self.assertLess(np.linalg.norm(final[:2] - (11, 0)), .5)
         self.assertLess(final[2], pilot.start[2] + .3)
         self.assertEqual(hits, 0)
-        self.assertTrue(np.all(world.sim.mj_data.xfrc_applied[pilot.root] == 0))
+        self.assertTrue(np.all(data.xfrc_applied[pilot.root] == 0))
+        post_touchdown_legs = []
+        for index in range(round(.8 / world.dt)):
+            self.assertEqual(pilot.step(), "landed")
+            self.assertFalse(world.obstacle_contact())
+            if index % 20 == 0:
+                post_touchdown_legs.append(world.sim.get_joint_angles(world.body.name)
+                                           [world.body.actuated_idx[legs]])
+        self.assertGreater(np.linalg.norm(data.xpos[pilot.root, :2] - final[:2]), .4)
+        self.assertTrue(np.all(np.ptp(post_touchdown_legs, axis=0) > .005))
+        self.assertTrue(np.all(data.xfrc_applied[pilot.root] == 0))
 
 
 if __name__ == "__main__":
