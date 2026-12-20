@@ -13,6 +13,7 @@ from configs.sim_config import SimConfig
 from environment.world import FlyWorld
 from integration.brain_to_body import BrainToBodyDecoder
 from integration.flight_control import FlightController, body_targets, heading, wrap_angle
+from integration.ground_control import GroundStabilizer
 
 
 def argument_parser():
@@ -103,6 +104,7 @@ def run(args) -> dict:
         env.warmup(max(cfg.warmup_steps, round(0.06 / env.dt)))
         start = env.sim.mj_data.xpos[body.thorax_id].copy()
         pilot = FlightController(env) if args.mode == "flight" else None
+        ground = GroundStabilizer(env) if neural else None
         print(f"[FlyLoop] Режим {args.mode}. Приводы: {len(body.actuated_dofs)} "
               f"(ноги: {len(decoder.dof_mapping)}, остальные: {len(body.extra_dofs)}).")
         if pilot:
@@ -112,9 +114,11 @@ def run(args) -> dict:
         vision_values = (0., 0.)
         state = "walking"
         measured = dict(max_height=float(start[2]), obstacle_contact_steps=0, step_count=0)
+        min_up = 1.0
+        inverted_steps = 0
 
         def one_step(index):
-            nonlocal state, vision_values
+            nonlocal state, vision_values, min_up, inverted_steps
             if pilot:
                 state = pilot.step()
             else:
@@ -141,8 +145,17 @@ def run(args) -> dict:
                     action, _ = decoder.decode(leg_loads=loads, route_turn=turn)
                 else:
                     action, _ = decoder.decode(drive_command=0.78, route_turn=turn)
-                env.step(body_targets(body, action, env.sim.mj_data.time, turn=turn))
+                target = body_targets(body, action, env.sim.mj_data.time, turn=turn)
+                if ground:
+                    target = ground.apply(target)
+                env.step(target)
+                if ground:
+                    state = ground.state
             data = env.sim.mj_data
+            if neural:
+                up = float(data.xmat[body.thorax_id, 8])
+                min_up = min(min_up, up)
+                inverted_steps += int(up < 0.0)
             measured["step_count"] += 1
             measured["max_height"] = max(measured["max_height"], float(data.xpos[body.thorax_id, 2]))
             if env.obstacle_contact():
@@ -166,11 +179,16 @@ def run(args) -> dict:
                                fps=cfg.target_fps, max_steps=max_steps, rate=rate)
         finish = env.sim.mj_data.xpos[body.thorax_id].copy()
         measured.update(phase=state, initial_xyz=start.tolist(), final_xyz=finish.tolist())
+        if neural:
+            measured.update(max_tilt_deg=round(math.degrees(math.acos(max(-1., min(1., min_up)))), 2),
+                            inverted_steps=inverted_steps)
         print(f"[FlyLoop] Итог: {measured}")
         return measured
     finally:
         if "pilot" in locals() and pilot is not None:
             pilot.clear()
+        if "ground" in locals() and ground is not None:
+            ground.clear()
         env.close()
 
 
