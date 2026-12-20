@@ -1,6 +1,7 @@
 """Interactive FlyLoop and finite, renderer-free verification runs."""
 import argparse
 import math
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,33 @@ def argument_parser():
     p.add_argument("--seconds", type=float, help="Stop after this much simulated time.")
     p.add_argument("--seed", type=int, default=7, help="Seed for background input in BANC mode.")
     return p
+
+
+def play_in_viewer(viewer, step, *, dt, fps, max_steps,
+                   clock=time.monotonic, sleep=time.sleep):
+    """Update the window on wall time; let slow physics run in slow motion."""
+    period = 1.0 / fps
+    fractional_steps = 0.0
+    index = 0
+    viewer.sync(state_only=True)
+    while viewer.is_running() and (max_steps is None or index < max_steps):
+        deadline = clock() + period
+        fractional_steps += period / dt
+        budget = int(fractional_steps)
+        fractional_steps -= budget
+        if max_steps is not None:
+            budget = min(budget, max_steps - index)
+        for offset in range(budget):
+            # One slow physics step can miss a frame, but never queue a backlog.
+            if offset and clock() >= deadline:
+                break
+            step(index)
+            index += 1
+        viewer.sync(state_only=True)
+        delay = deadline - clock()
+        if delay > 0:
+            sleep(delay)
+    return index
 
 
 def run(args) -> dict:
@@ -117,7 +145,7 @@ def run(args) -> dict:
 
         if args.headless:
             for index in range(max_steps):
-                if one_step(index) == "landed":
+                if one_step(index) == "landed" and args.seconds is None:
                     break
         else:
             import mujoco.viewer as viewer_api
@@ -128,12 +156,8 @@ def run(args) -> dict:
                     viewer.cam.distance = 12.0
                     viewer.cam.elevation = -28.0
                     viewer.cam.azimuth = 145.0
-                index = 0
-                while viewer.is_running() and (max_steps is None or index < max_steps):
-                    one_step(index)
-                    if index % cfg.render_every == 0:
-                        viewer.sync(state_only=True)
-                    index += 1
+                play_in_viewer(viewer, one_step, dt=env.dt,
+                               fps=cfg.target_fps, max_steps=max_steps)
         finish = env.sim.mj_data.xpos[body.thorax_id].copy()
         measured.update(phase=state, initial_xyz=start.tolist(), final_xyz=finish.tolist())
         print(f"[FlyLoop] Итог: {measured}")
