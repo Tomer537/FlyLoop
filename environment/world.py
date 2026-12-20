@@ -28,7 +28,7 @@ PILLARS = (
 
 
 class FlyWorld:
-    def __init__(self, body: FlyBody, *, timestep=None, obstacles=PILLARS):
+    def __init__(self, body: FlyBody, *, timestep=None, obstacles=PILLARS, decorate=None):
         self.body = body
         self.obstacles = tuple(obstacles)
         self.world = FlatGroundWorld()
@@ -41,6 +41,8 @@ class FlyWorld:
                 size=[pillar.radius, pillar.height / 2, 0.0],
                 rgba=pillar.rgba,
             )
+        if decorate is not None:
+            decorate(root)
         self.world.add_fly(
             body.fly, [0, 0, 0.85], Rotation3D(format="quat", values=[1, 0, 0, 0]),
             bodysegs_with_ground_contact=ContactBodiesPreset.LEGS_THORAX_ABDOMEN_HEAD,
