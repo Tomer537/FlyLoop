@@ -1,27 +1,22 @@
 """Interactive FlyLoop and finite, renderer-free verification runs."""
 import argparse
 import math
+import os
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from threading import Event
 
-import mujoco
-import numpy as np
-
-from body.fly_model import FlyBody
 from configs.sim_config import SimConfig
-from environment.world import FlyWorld
-from integration.brain_to_body import BrainToBodyDecoder
-from integration.flight_control import FlightController, body_targets, heading, wrap_angle
-from integration.ground_control import GroundStabilizer
-
 
 def argument_parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode", choices=("walk", "demo", "flight", "habitat"), default="walk",
-                   help="walk: BANC; demo: procedural walking; flight: assisted flight; habitat: stimuli")
+    p.add_argument("--mode", choices=("walk", "demo", "flight", "habitat"), default="habitat",
+                   help="habitat: stimuli (default); walk: BANC; demo: walking without BANC; flight: assisted flight")
     p.add_argument("--headless", action="store_true", help="Run without eye or viewer rendering.")
+    p.add_argument("--window-backend", choices=("auto", "native", "x11"), default="auto",
+                   help="On Linux, prefer XWayland if available; native keeps the current session backend.")
     p.add_argument("--seconds", type=float, help="Stop after this much simulated time.")
     p.add_argument("--seed", type=int, help="Reproducible habitat layout or BANC input.")
     p.add_argument("--food", type=float, nargs=2, metavar=("X", "Y"),
@@ -30,6 +25,28 @@ def argument_parser():
     p.add_argument("--playback-rate", type=float, default=1.0,
                    help="Viewer speed from 0 to 1; try 0.1 to inspect wingbeats.")
     return p
+
+
+def configure_display(args, environ=None, platform=None):
+    """Choose a window backend before any GLFW or vision context is created."""
+    if args.headless:
+        return
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    backend = args.window_backend
+    if not platform.startswith("linux"):
+        if backend == "x11":
+            raise ValueError("--window-backend x11 доступен только на Linux.")
+        return
+    if not (environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY")):
+        raise ValueError("Нет графического дисплея. Для проверки добавь --headless.")
+    if backend == "x11" and not environ.get("DISPLAY"):
+        raise ValueError("X11/XWayland недоступен. Убери --window-backend x11 или добавь --headless.")
+    wayland = environ.get("XDG_SESSION_TYPE") == "wayland" or (
+        not environ.get("XDG_SESSION_TYPE") and environ.get("WAYLAND_DISPLAY"))
+    if backend == "x11" or (backend == "auto" and wayland and environ.get("DISPLAY")):
+        environ["XDG_SESSION_TYPE"] = "x11"
+
 
 
 def play_in_viewer(viewer, step, *, dt, fps, max_steps, rate=1.0,
@@ -73,6 +90,16 @@ def run(args) -> dict:
     rate = getattr(args, "playback_rate", 1.0)
     if not 0 < rate <= 1:
         raise ValueError("--playback-rate must be greater than 0 and at most 1.")
+
+    configure_display(args)
+    import mujoco
+    import numpy as np
+
+    from body.fly_model import FlyBody
+    from environment.world import FlyWorld
+    from integration.brain_to_body import BrainToBodyDecoder
+    from integration.flight_control import FlightController, body_targets, heading, wrap_angle
+    from integration.ground_control import GroundStabilizer
 
     scene = None
     if args.mode == "habitat":
@@ -193,15 +220,23 @@ def run(args) -> dict:
             import mujoco.viewer as viewer_api
             view_options = ({"key_callback": lambda key: alarm.set() if key == ord("T") else None}
                             if habitat else {})
-            with viewer_api.launch_passive(env.sim.mj_model, env.sim.mj_data, **view_options) as viewer:
+            try:
+                window = viewer_api.launch_passive(env.sim.mj_model, env.sim.mj_data, **view_options)
+            except (RuntimeError, mujoco.FatalError) as error:
+                raise ValueError(f"Не удалось открыть окно MuJoCo: {error}. "
+                                 "Попробуй --window-backend native или --headless.") from error
+            with window as viewer:
                 with viewer.lock():
                     viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
                     viewer.cam.trackbodyid = body.thorax_id
                     viewer.cam.distance = 12.0
                     viewer.cam.elevation = -28.0
                     viewer.cam.azimuth = 145.0
-                play_in_viewer(viewer, one_step, dt=env.dt,
-                               fps=cfg.target_fps, max_steps=max_steps, rate=rate)
+                try:
+                    play_in_viewer(viewer, one_step, dt=env.dt,
+                                   fps=cfg.target_fps, max_steps=max_steps, rate=rate)
+                except KeyboardInterrupt:
+                    print("[FlyLoop] Остановлено пользователем.")
         finish = env.sim.mj_data.xpos[body.thorax_id].copy()
         measured.update(phase=state, initial_xyz=start.tolist(), final_xyz=finish.tolist())
         if habitat:
@@ -229,6 +264,14 @@ def main():
         run(parser.parse_args())
     except (ValueError, FileNotFoundError) as error:
         parser.error(str(error))
+    except ModuleNotFoundError as error:
+        if error.name not in {"mujoco", "numpy", "flygym", "torch", "scipy", "glfw", "OpenGL"}:
+            raise
+        parser.error(f"Не найден пакет {error.name}. Запусти ./scripts/setup.sh "
+                     "и используй .venv/bin/python.")
+    except KeyboardInterrupt:
+        print("[FlyLoop] Остановлено пользователем.", file=sys.stderr)
+        raise SystemExit(130) from None
 
 
 if __name__ == "__main__":
