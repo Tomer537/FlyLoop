@@ -3,17 +3,17 @@ set -euo pipefail
 
 MODE=""
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    echo "Usage: ./scripts/setup.sh [--demo|--flight|--walk] [--headless] [--seconds N]"
+    echo "Usage: ./scripts/setup.sh [--habitat|--demo|--flight|--walk] [main.py options]"
     echo "No flag installs dependencies only. The other modes install and run."
     exit 0
 fi
 case "${1:-}" in
-    --demo|--flight|--walk) MODE="${1#--}"; shift ;;
+    --habitat|--demo|--flight|--walk) MODE="${1#--}"; shift ;;
     "") ;;
     *) echo "[ERROR] Unknown option: $1" >&2; exit 2 ;;
 esac
 if [[ -z "$MODE" && "$#" -gt 0 ]]; then
-    echo "[ERROR] Runtime options require --demo, --flight or --walk." >&2
+    echo "[ERROR] Runtime options require --habitat, --demo, --flight or --walk." >&2
     exit 2
 fi
 
@@ -23,7 +23,7 @@ cd "$ROOT_DIR"
 VENV_PYTHON="$ROOT_DIR/.venv/bin/python"
 
 echo "=========================================="
-echo "           FLY AND HIGH SETUP"
+echo "           FLYLOOP SETUP"
 echo "=========================================="
 
 if [[ "$(uname -s)" != "Linux" ]]; then
@@ -98,6 +98,7 @@ if [[ -n "$MODE" ]]; then
     exec "$VENV_PYTHON" main.py --mode "$MODE" "$@"
 fi
 echo "Next commands:"
+echo "  .venv/bin/python main.py         # Interactive habitat, no BANC download."
 echo "  .venv/bin/python main.py --mode demo"
 echo "  .venv/bin/python main.py --mode flight"
 echo "  ./scripts/setup.sh --walk         # Downloads and builds the BANC connectome."
