@@ -4,6 +4,7 @@ import math
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from threading import Event
 
 import mujoco
 import numpy as np
@@ -18,11 +19,14 @@ from integration.ground_control import GroundStabilizer
 
 def argument_parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--mode", choices=("walk", "demo", "flight"), default="walk",
-                   help="walk: BANC; demo: procedural walking; flight: procedural flight")
+    p.add_argument("--mode", choices=("walk", "demo", "flight", "habitat"), default="walk",
+                   help="walk: BANC; demo: procedural walking; flight: assisted flight; habitat: stimuli")
     p.add_argument("--headless", action="store_true", help="Run without eye or viewer rendering.")
     p.add_argument("--seconds", type=float, help="Stop after this much simulated time.")
-    p.add_argument("--seed", type=int, default=7, help="Seed for background input in BANC mode.")
+    p.add_argument("--seed", type=int, help="Reproducible habitat layout or BANC input.")
+    p.add_argument("--food", type=float, nargs=2, metavar=("X", "Y"),
+                   help="Move habitat food to these coordinates (mm).")
+    p.add_argument("--no-threat", action="store_true", help="Disable the habitat's automatic stimulus.")
     p.add_argument("--playback-rate", type=float, default=1.0,
                    help="Viewer speed from 0 to 1; try 0.1 to inspect wingbeats.")
     return p
@@ -70,9 +74,18 @@ def run(args) -> dict:
     if not 0 < rate <= 1:
         raise ValueError("--playback-rate must be greater than 0 and at most 1.")
 
+    scene = None
+    if args.mode == "habitat":
+        from integration.habitat import HabitatController, HabitatScene
+        seed = args.seed if args.seed is not None else int(np.random.SeedSequence().generate_state(1)[0])
+        scene = HabitatScene.from_seed(seed, food=args.food, threat_delay=None if args.no_threat else 1.8)
+    elif args.food is not None or args.no_threat:
+        raise ValueError("--food and --no-threat require --mode habitat")
+
     uses_eyes = args.mode == "walk" and not args.headless
     body = FlyBody(kp=cfg.kp_actuator, vision=uses_eyes)
-    env = FlyWorld(body, timestep=cfg.physics_dt)
+    settings = dict(obstacles=scene.obstacles, decorate=scene.decorate) if scene else {}
+    env = FlyWorld(body, timestep=cfg.physics_dt, **settings)
     try:
         if cfg.brain_substeps < 1:
             raise ValueError("brain_substeps must be positive.")
@@ -84,7 +97,7 @@ def run(args) -> dict:
             from sensors.proprioception import ProprioceptionSensor
             from sensors.vision import VisionSensor
 
-            torch.manual_seed(args.seed)
+            torch.manual_seed(args.seed if args.seed is not None else 7)
             brain = BANCBrainSimulator(cfg, dt=env.dt / cfg.brain_substeps)
             encoder = BodyToBrainEncoder(brain)
             proprio = ProprioceptionSensor(body)
@@ -105,12 +118,17 @@ def run(args) -> dict:
         start = env.sim.mj_data.xpos[body.thorax_id].copy()
         pilot = FlightController(env) if args.mode == "flight" else None
         ground = GroundStabilizer(env) if neural else None
+        habitat = HabitatController(env, decoder, scene) if scene else None
         print(f"[FlyLoop] Режим {args.mode}. Приводы: {len(body.actuated_dofs)} "
               f"(ноги: {len(decoder.dof_mapping)}, остальные: {len(body.extra_dofs)}).")
         if pilot:
             print("[FlyLoop] Полёт: крылья двигаются; подъёмная сила приближённая, без BANC.")
 
-        max_steps = round((args.seconds or 5.0) / env.dt) if args.headless or args.seconds else None
+        alarm = Event() if habitat else None
+        if scene:
+            print(f"[Habitat] seed={seed}; еда={scene.food}; T — внешний стимул. Без BANC.")
+
+        max_steps = round((args.seconds or (8.0 if scene else 5.0)) / env.dt) if args.headless or args.seconds else None
         vision_values = (0., 0.)
         state = "walking"
         measured = dict(max_height=float(start[2]), obstacle_contact_steps=0, step_count=0)
@@ -119,7 +137,12 @@ def run(args) -> dict:
 
         def one_step(index):
             nonlocal state, vision_values, min_up, inverted_steps
-            if pilot:
+            if habitat:
+                if alarm.is_set():
+                    alarm.clear()
+                    habitat.alarm()
+                state = habitat.step()
+            elif pilot:
                 state = pilot.step()
             else:
                 pos = env.sim.mj_data.xpos[body.thorax_id]
@@ -168,7 +191,9 @@ def run(args) -> dict:
                     break
         else:
             import mujoco.viewer as viewer_api
-            with viewer_api.launch_passive(env.sim.mj_model, env.sim.mj_data) as viewer:
+            view_options = ({"key_callback": lambda key: alarm.set() if key == ord("T") else None}
+                            if habitat else {})
+            with viewer_api.launch_passive(env.sim.mj_model, env.sim.mj_data, **view_options) as viewer:
                 with viewer.lock():
                     viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
                     viewer.cam.trackbodyid = body.thorax_id
@@ -179,6 +204,10 @@ def run(args) -> dict:
                                fps=cfg.target_fps, max_steps=max_steps, rate=rate)
         finish = env.sim.mj_data.xpos[body.thorax_id].copy()
         measured.update(phase=state, initial_xyz=start.tolist(), final_xyz=finish.tolist())
+        if habitat:
+            measured.update(seed=seed, food_xy=list(scene.food), events=habitat.events,
+                            min_food_distance=round(habitat.min_food_distance, 3),
+                            escape_landings=habitat.landing_count)
         if neural:
             measured.update(max_tilt_deg=round(math.degrees(math.acos(max(-1., min(1., min_up)))), 2),
                             inverted_steps=inverted_steps)
@@ -187,6 +216,8 @@ def run(args) -> dict:
     finally:
         if "pilot" in locals() and pilot is not None:
             pilot.clear()
+        if "habitat" in locals() and habitat is not None:
+            habitat.clear()
         if "ground" in locals() and ground is not None:
             ground.clear()
         env.close()
