@@ -2,7 +2,9 @@
 from pathlib import Path
 import math
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -10,7 +12,7 @@ import numpy as np
 
 from environment.world import Pillar
 from integration.flight_control import plan_path
-from integration.habitat import HabitatScene, plan_ground_route
+from integration.habitat import HabitatController, HabitatScene, plan_ground_route
 from integration.habitat_policy import HabitatPolicy
 
 
@@ -50,6 +52,29 @@ class HabitatEdgeTests(unittest.TestCase):
                           for _ in range(12)], ["seek"] * 12)
         self.assertEqual(policy.step(food_distance=8, threat_distance=None), "seek")
         self.assertEqual(policy.step(food_distance=8, threat_distance=1), "escape")
+
+
+    def test_controller_attempts_blocked_flight_only_once_per_pulse(self):
+        controller = HabitatController.__new__(HabitatController)
+        controller.data = SimpleNamespace(time=0., xpos=np.zeros((1, 3)),
+                                          mocap_pos=np.zeros((1, 3)))
+        controller.root = controller.threat_marker = 0
+        controller.started = controller.pulse_at = 0.
+        controller.pulse_origin = np.array((1., 0.))
+        controller.food = np.array((8., 0.))
+        controller.scene = SimpleNamespace(threat_delay=None)
+        controller.policy = HabitatPolicy(.1)
+        controller.min_food_distance = math.inf
+        controller.route = None
+        controller.pilot = None
+        controller._record = Mock()
+        controller._walk = Mock()
+        controller._escape_pilot = Mock(return_value=None)
+        self.assertEqual(controller.step(), "escape_blocked")
+        for tick in range(1, 6):
+            controller.data.time = .1 * tick
+            self.assertEqual(controller.step(), "route_blocked")
+        self.assertEqual(controller._escape_pilot.call_count, 1)
 
 
 if __name__ == "__main__":
