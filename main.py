@@ -1,135 +1,155 @@
+"""Interactive FlyLoop and finite, renderer-free verification runs."""
+import argparse
+import math
+from pathlib import Path
+from types import SimpleNamespace
 
-import numpy as np
 import mujoco
-import mujoco.viewer
+import numpy as np
 
-from configs.sim_config import SimConfig
 from body.fly_model import FlyBody
+from configs.sim_config import SimConfig
 from environment.world import FlyWorld
-from brain.neural_simulator import BANCBrainSimulator
-from sensors.proprioception import ProprioceptionSensor
-from sensors.vision import VisionSensor
-from integration.body_to_brain import BodyToBrainEncoder
 from integration.brain_to_body import BrainToBodyDecoder
+from integration.flight_control import FlightController, body_targets, heading, wrap_angle
+
+
+def argument_parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--mode", choices=("walk", "demo", "flight"), default="walk",
+                   help="walk: BANC; demo: procedural walking; flight: procedural flight")
+    p.add_argument("--headless", action="store_true", help="Run without eye or viewer rendering.")
+    p.add_argument("--seconds", type=float, help="Stop after this much simulated time.")
+    p.add_argument("--seed", type=int, default=7, help="Seed for background input in BANC mode.")
+    return p
+
+
+def run(args) -> dict:
+    cfg = SimConfig()
+    if args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0):
+        raise ValueError("--seconds must be finite and positive.")
+    if args.mode == "walk" and not Path(cfg.brain_path).is_file():
+        raise FileNotFoundError(
+            f"Нет модели BANC: {cfg.brain_path}. "
+            "Для ходьбы с коннектомом запусти ./scripts/setup.sh --walk, "
+            "для просмотра без набора данных — python main.py --mode demo."
+        )
+
+    uses_eyes = args.mode == "walk" and not args.headless
+    body = FlyBody(kp=cfg.kp_actuator, vision=uses_eyes)
+    env = FlyWorld(body, timestep=cfg.physics_dt)
+    try:
+        if cfg.brain_substeps < 1:
+            raise ValueError("brain_substeps must be positive.")
+        neural = args.mode == "walk"
+        if neural:
+            import torch
+            from brain.neural_simulator import BANCBrainSimulator
+            from integration.body_to_brain import BodyToBrainEncoder
+            from sensors.proprioception import ProprioceptionSensor
+            from sensors.vision import VisionSensor
+
+            torch.manual_seed(args.seed)
+            brain = BANCBrainSimulator(cfg, dt=env.dt / cfg.brain_substeps)
+            encoder = BodyToBrainEncoder(brain)
+            proprio = ProprioceptionSensor(body)
+            vision = VisionSensor(body) if uses_eyes else None
+            walking_dns = [k for k in brain.dn_by_type if k.startswith(cfg.dn_prefixes)]
+            active_mappings = sum(bool(set(ext + flex) & brain.motor_activation.keys())
+                                  for _, _, _, ext, flex in
+                                  BrainToBodyDecoder(brain, body.actuated_dof_objs, body.neutral_action).dof_mapping)
+            print(f"[BANC] Найдены группы мотонейронов для {active_mappings} суставов ног; "
+                  f"групп нисходящего сигнала: {len(walking_dns)}.")
+        else:
+            brain = SimpleNamespace(cfg=cfg, dt=env.dt, motor_activation={},
+                                    left_steer_rate=0., right_steer_rate=0.)
+
+        decoder = BrainToBodyDecoder(brain, body.actuated_dof_objs, body.neutral_action,
+                                     physics_dt=env.dt)
+        env.warmup(max(cfg.warmup_steps, round(0.06 / env.dt)))
+        start = env.sim.mj_data.xpos[body.thorax_id].copy()
+        pilot = FlightController(env) if args.mode == "flight" else None
+        print(f"[FlyLoop] Режим {args.mode}. Приводы: {len(body.actuated_dofs)} "
+              f"(ноги: {len(decoder.dof_mapping)}, остальные: {len(body.extra_dofs)}).")
+        if pilot:
+            print("[FlyLoop] Полёт: крылья двигаются; подъёмная сила приближённая, без BANC.")
+
+        max_steps = round((args.seconds or 5.0) / env.dt) if args.headless or args.seconds else None
+        vision_values = (0., 0.)
+        state = "walking"
+        measured = dict(max_height=float(start[2]), obstacle_contact_steps=0, step_count=0)
+
+        def one_step(index):
+            nonlocal state, vision_values
+            if pilot:
+                state = pilot.step()
+            else:
+                pos = env.sim.mj_data.xpos[body.thorax_id]
+                yaw = heading(env.sim, body.thorax_id)
+                # A short-range geometric cue, independent of the BANC optical input.
+                turn = 0.
+                for pole in env.obstacles:
+                    offset = np.array([pole.x, pole.y]) - pos[:2]
+                    dist = float(np.linalg.norm(offset))
+                    bearing = wrap_angle(math.atan2(offset[1], offset[0]) - yaw)
+                    if dist < 3.5 and abs(bearing) < 0.65:
+                        turn += (-1 if bearing >= 0 else 1) * (1 - dist / 3.5)
+                turn = float(np.clip(turn, -1, 1))
+                if neural:
+                    angles, velocities, loads = proprio.read(env.sim)
+                    if vision is not None and index % cfg.vision_every == 0:
+                        vision_values = vision.read(env.sim)
+                    current = encoder.encode(angles, velocities, loads,
+                                             vision_lr=vision_values,
+                                             dn_drive_types=walking_dns if index >= cfg.dn_start_step else None)
+                    for _ in range(cfg.brain_substeps):
+                        brain.step(current)
+                    action, _ = decoder.decode(leg_loads=loads, route_turn=turn)
+                else:
+                    action, _ = decoder.decode(drive_command=0.78, route_turn=turn)
+                env.step(body_targets(body, action, env.sim.mj_data.time, turn=turn))
+            data = env.sim.mj_data
+            measured["step_count"] += 1
+            measured["max_height"] = max(measured["max_height"], float(data.xpos[body.thorax_id, 2]))
+            if env.obstacle_contact():
+                measured["obstacle_contact_steps"] += 1
+            return state
+
+        if args.headless:
+            for index in range(max_steps):
+                if one_step(index) == "landed":
+                    break
+        else:
+            import mujoco.viewer as viewer_api
+            with viewer_api.launch_passive(env.sim.mj_model, env.sim.mj_data) as viewer:
+                with viewer.lock():
+                    viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+                    viewer.cam.trackbodyid = body.thorax_id
+                    viewer.cam.distance = 12.0
+                    viewer.cam.elevation = -28.0
+                    viewer.cam.azimuth = 145.0
+                index = 0
+                while viewer.is_running() and (max_steps is None or index < max_steps):
+                    one_step(index)
+                    if index % cfg.render_every == 0:
+                        viewer.sync(state_only=True)
+                    index += 1
+        finish = env.sim.mj_data.xpos[body.thorax_id].copy()
+        measured.update(phase=state, initial_xyz=start.tolist(), final_xyz=finish.tolist())
+        print(f"[FlyLoop] Итог: {measured}")
+        return measured
+    finally:
+        if "pilot" in locals() and pilot is not None:
+            pilot.clear()
+        env.close()
 
 
 def main():
-    cfg = SimConfig()
-
-    # 1. Инициализация тела и окружения
-    body = FlyBody(kp=cfg.kp_actuator)
-    env = FlyWorld(body)
-
-    # 2. Инициализация мозга BANC
-    brain = BANCBrainSimulator(cfg, dt=env.dt)
-
-    # 3. Инициализация сенсоров и интеграции
-    proprio = ProprioceptionSensor(body)
-    vision = VisionSensor(body)
-
-    encoder = BodyToBrainEncoder(brain)
-    decoder = BrainToBodyDecoder(
-        brain,
-        body.actuated_dof_objs,
-        body.neutral_action
-    )
-
-    walking_dns = [
-        k for k in brain.dn_by_type.keys()
-        if k.startswith(cfg.dn_prefixes)
-    ]
-
-    print(
-        f"[System] Суставы: {len(decoder.dof_mapping)}/42 | "
-        f"Фоторецепторы: "
-        f"L={len(brain.sensory_groups.get('L:retina', []))}, "
-        f"R={len(brain.sensory_groups.get('R:retina', []))}"
-    )
-
+    parser = argument_parser()
     try:
-        # 4. Подготовка физического окружения
-        env.warmup(cfg.warmup_steps)
-
-        print("[System] Запуск интерактивного окна MuJoCo со зрением...")
-
-        with mujoco.viewer.launch_passive(
-            env.sim.mj_model,
-            env.sim.mj_data
-        ) as viewer:
-
-            # Настройка камеры
-            with viewer.lock():
-                viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
-                viewer.cam.trackbodyid = body.thorax_id
-
-                viewer.cam.distance = 8.0
-                viewer.cam.elevation = -30.0
-                viewer.cam.azimuth = 145.0
-
-            step = 0
-            vis_lr = (0.0, 0.0)
-
-            # 5. Главный цикл: тело -> мозг -> тело
-            while viewer.is_running():
-
-                # А. Проприоцепция и зрение
-                leg_angles, leg_vels, leg_loads = proprio.read(env.sim)
-
-                if step % cfg.vision_every == 0:
-                    vis_lr = vision.read(env.sim)
-
-                # Б. Сенсорные сигналы для BANC
-                active_dns = (
-                    walking_dns
-                    if step > cfg.dn_start_step
-                    else None
-                )
-
-                I_ext = encoder.encode(
-                    leg_angles,
-                    leg_vels,
-                    leg_loads,
-                    vision_lr=vis_lr,
-                    dn_drive_types=active_dns,
-                )
-
-                # В. Шаг нейронной сети
-                for _ in range(cfg.brain_substeps):
-                    brain.step(I_ext)
-
-                # Г. Преобразование активности мозга в движения
-                target_action, deltas = decoder.decode(
-                    leg_loads=leg_loads
-                )
-
-                # Д. Шаг физической симуляции
-                env.step(target_action)
-
-                # Е. Передача актуального состояния в Viewer
-                viewer.sync(state_only=True)
-
-                # Ж. Диагностическая информация
-                if step % 500 == 0:
-                    pos = env.sim.mj_data.xpos[body.thorax_id]
-
-                    print(
-                        f"Шаг {step:05d} | "
-                        f"Спайков: {int(brain.spikes.sum().item()):4d} | "
-                        f"Глаза L/R: {vis_lr[0]:.2f}/{vis_lr[1]:.2f} | "
-                        f"DNa L/R: "
-                        f"{brain.left_steer_rate:.3f}/"
-                        f"{brain.right_steer_rate:.3f} | "
-                        f"Позиция: "
-                        f"[{pos[0]:+.2f}, "
-                        f"{pos[1]:+.2f}, "
-                        f"{pos[2]:+.2f}]"
-                    )
-
-                step += 1
-
-    finally:
-        env.close()
-        print("[System] Симуляция завершена.")
+        run(parser.parse_args())
+    except (ValueError, FileNotFoundError) as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":
